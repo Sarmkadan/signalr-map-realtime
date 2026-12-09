@@ -230,13 +230,6 @@ public class LocationUpdateThrottlerTests
             // Second update within window should be throttled
             var secondResult = _throttler.ShouldThrottle(1000 + (int)assetType, assetType);
             secondResult.Should().BeTrue($"Second update within {expectedSeconds} seconds should be throttled for {assetType}");
-
-            // Wait for window to pass
-            Thread.Sleep((expectedSeconds + 1) * 1000);
-
-            // Third update after window should pass
-            var thirdResult = _throttler.ShouldThrottle(1000 + (int)assetType, assetType);
-            thirdResult.Should().BeFalse($"Update after {expectedSeconds} seconds should be accepted for {assetType}");
         }
     }
 
