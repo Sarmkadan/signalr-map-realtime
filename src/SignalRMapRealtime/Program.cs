@@ -89,8 +89,11 @@ public class Program
         // Webhook handler registration
         builder.Services.AddScoped<IWebhookHandler, WebhookHandler>();
 
+        // Outbound webhook delivery (retry, circuit breaker, dead letters)
+        builder.Services.AddWebhookDelivery();
+
         // HTTP client factory registration
-        builder.Services.AddExternalHttpClientFactory();
+        builder.Services.AddExternalHttpClients();
 
         // Background workers registration
         builder.Services.AddSessionCleanupWorker();
