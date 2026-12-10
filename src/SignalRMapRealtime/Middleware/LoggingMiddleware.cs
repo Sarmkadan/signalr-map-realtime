@@ -7,6 +7,7 @@
 namespace SignalRMapRealtime.Middleware;
 
 using System.Text;
+using SignalRMapRealtime.Authentication;
 
 /// <summary>
 /// Middleware for comprehensive HTTP request/response logging.
@@ -17,6 +18,15 @@ public class LoggingMiddleware
 {
     private readonly RequestDelegate _next;
     private readonly ILogger<LoggingMiddleware> _logger;
+
+    /// <summary>
+    /// Query parameters that carry credentials and must never be logged in clear text.
+    /// </summary>
+    private static readonly string[] SensitiveQueryParams =
+    {
+        AuthenticationConstants.ApiKeyQueryParamName,
+        "access_token"
+    };
 
     /// <summary>
     /// Initializes the logging middleware with the next middleware in the pipeline.
@@ -83,7 +93,7 @@ public class LoggingMiddleware
 
         var logMessage = new StringBuilder();
         logMessage.AppendLine($"[HTTP REQUEST] TraceId: {traceId}");
-        logMessage.AppendLine($"  Method: {request.Method} {request.Path}{request.QueryString}");
+        logMessage.AppendLine($"  Method: {request.Method} {request.Path}{RedactSensitiveQuery(request.QueryString)}");
         logMessage.AppendLine($"  Host: {request.Host}");
         logMessage.AppendLine($"  ContentType: {request.ContentType}");
         logMessage.AppendLine($"  ContentLength: {request.ContentLength}");
@@ -169,6 +179,35 @@ public class LoggingMiddleware
     {
         var pathValue = path.Value ?? string.Empty;
         return pathValue.StartsWith("/health") || pathValue.StartsWith("/swagger");
+    }
+
+    /// <summary>
+    /// Replaces the values of API key query parameters with <c>***</c> so credentials are not written to logs.
+    /// Parameter names and all other parameters are kept as-is.
+    /// </summary>
+    /// <param name="query">The request query string, including the leading <c>?</c> when present.</param>
+    /// <returns>The redacted query string, or an empty string when <paramref name="query"/> has no value.</returns>
+    private static string RedactSensitiveQuery(QueryString query)
+    {
+        if (!query.HasValue)
+            return string.Empty;
+
+        var redactedParts = query.Value!
+            .TrimStart('?')
+            .Split('&')
+            .Select(part =>
+            {
+                var separatorIndex = part.IndexOf('=');
+                if (separatorIndex < 0)
+                    return part;
+
+                var name = Uri.UnescapeDataString(part[..separatorIndex]);
+                return SensitiveQueryParams.Contains(name, StringComparer.OrdinalIgnoreCase)
+                    ? $"{part[..separatorIndex]}=***"
+                    : part;
+            });
+
+        return "?" + string.Join('&', redactedParts);
     }
 
     /// <summary>
