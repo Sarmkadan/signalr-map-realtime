@@ -29,7 +29,8 @@ public sealed class GeofenceManager : IDisposable
     private readonly ILogger<GeofenceManager> _logger;
     private readonly ConcurrentDictionary<Guid, DateTimeOffset> _zoneExpiry = new();
     private readonly Timer _expiryTimer;
-    private bool _disposed;
+    private int _purgeInProgress;
+    private volatile bool _disposed;
 
     /// <summary>Initializes a new instance of the <see cref="GeofenceManager"/> class.</summary>
     /// <param name="geofenceService">Underlying geofence service for zone operations.</param>
@@ -235,16 +236,51 @@ public sealed class GeofenceManager : IDisposable
             throw new ArgumentOutOfRangeException(paramName, value, "Longitude must be between -180 and 180 degrees.");
     }
 
-    private void PurgeExpiredZones(object? state)
-    {
-        var now = DateTimeOffset.UtcNow;
-        var expired = _zoneExpiry.Where(kv => kv.Value <= now).Select(kv => kv.Key).ToList();
+    /// <summary>Timer callback. Starts a purge pass without waiting for it; the pass handles its own failures.</summary>
+    private void PurgeExpiredZones(object? state) => _ = PurgeExpiredZonesAsync();
 
-        foreach (var zoneId in expired)
+    /// <summary>
+    /// Removes expired zones from the geofence service. A zone stops being tracked only after its removal
+    /// succeeds; a zone whose removal throws or returns <c>false</c> keeps its expiry entry and is retried on the next pass.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when this pass ends. It completes immediately, doing nothing, if another pass is
+    /// still running or the manager has been disposed. It does not throw for removal failures.
+    /// </returns>
+    internal async Task PurgeExpiredZonesAsync()
+    {
+        if (_disposed || Interlocked.CompareExchange(ref _purgeInProgress, 1, 0) != 0)
+            return;
+
+        try
         {
-            _zoneExpiry.TryRemove(zoneId, out _);
-            _ = _geofenceService.RemoveZoneAsync(zoneId);
-            _logger.LogInformation("Auto-expired geofence zone {ZoneId}", zoneId);
+            var now = DateTimeOffset.UtcNow;
+            var expired = _zoneExpiry.Where(kv => kv.Value <= now).Select(kv => kv.Key).ToList();
+
+            foreach (var zoneId in expired)
+            {
+                if (_disposed) break;
+
+                try
+                {
+                    if (!await _geofenceService.RemoveZoneAsync(zoneId))
+                    {
+                        _logger.LogWarning("Geofence zone {ZoneId} was not removed on expiry; will retry on next purge", zoneId);
+                        continue;
+                    }
+
+                    _zoneExpiry.TryRemove(zoneId, out _);
+                    _logger.LogInformation("Auto-expired geofence zone {ZoneId}", zoneId);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Failed to auto-expire geofence zone {ZoneId}; will retry on next purge", zoneId);
+                }
+            }
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _purgeInProgress, 0);
         }
     }
 
