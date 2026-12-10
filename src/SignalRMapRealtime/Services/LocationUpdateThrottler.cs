@@ -138,8 +138,8 @@ public class LocationUpdateThrottler : IDisposable
                 _ => Channel.CreateBounded<LocationDto>(new BoundedChannelOptions(BufferCapacityPerVehicle)
                 {
                     FullMode = BoundedChannelFullMode.DropOldest,
-                    SingleReader = true,
-                    SingleWriter = true
+                    SingleReader = false,
+                    SingleWriter = false
                 })
             );
 
@@ -246,8 +246,9 @@ public class LocationUpdateThrottler : IDisposable
 
         try
         {
-            // Read all available updates from the channel
-            await foreach (var update in channel.Reader.ReadAllAsync().ConfigureAwait(false))
+            // Drain whatever is buffered right now. TryRead never waits, so this returns
+            // once the channel is empty; the channel itself is kept for subsequent writes.
+            while (channel.Reader.TryRead(out var update))
             {
                 updates.Add(update);
                 count++;
@@ -278,13 +279,6 @@ public class LocationUpdateThrottler : IDisposable
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error flushing channel for vehicle {VehicleId}", vehicleId);
-        }
-        finally
-        {
-            // Clear the channel after flushing
-            // Note: Channel doesn't have a clear method, so we just remove it
-            // New updates will create a new channel
-            _pendingUpdates.TryRemove(vehicleId, out _);
         }
 
         return count;
