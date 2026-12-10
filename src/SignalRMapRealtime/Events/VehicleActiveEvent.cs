@@ -35,7 +35,7 @@ public class VehicleActiveEvent : DomainEvent
     /// <summary>
     /// Time window configuration used for stale detection (in minutes).
     /// </summary>
-    public int StaleWindowMinutes { get; set; }
+    public double StaleWindowMinutes { get; set; }
 
     /// <summary>
     /// Time elapsed since the vehicle was marked stale when it recovered (in minutes).

@@ -8,7 +8,7 @@ The `VehicleStaleEvent` type has the following public members:
 * `VehicleName`: A string representing the vehicle's name.
 * `LastUpdateTime`: A `DateTime` object representing the last time the vehicle sent an update.
 * `StaleSince`: A `DateTime` object representing the time when the vehicle's data became stale.
-* `StaleWindowMinutes`: An integer representing the time window (in minutes) within which the vehicle's data is considered fresh.
+* `StaleWindowMinutes`: A double representing the time window (in minutes) within which the vehicle's data is considered fresh. Fractional values occur when the update interval is not a whole number of minutes (for example, 30 seconds × 2 = 1.0, 15 seconds × 2 = 0.5).
 * `TimeSinceLastUpdateMinutes`: A double representing the time (in minutes) since the vehicle's last update.
 * `IsRecovery`: A boolean indicating whether the vehicle's data is recovering from a stale state.
 * `WasPreviouslyStale`: A boolean indicating whether the vehicle's data was previously stale.

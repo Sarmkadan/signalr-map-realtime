@@ -23,7 +23,7 @@ Vehicle name or description. Defaults to `string.Empty`.
 When the vehicle sent its first location update after being stale (UTC).
 
 ### StaleWindowMinutes
-**Type:** `int`  
+**Type:** `double`  
 Time window configuration used for stale detection, in minutes.
 
 ### TimeInStaleStateMinutes

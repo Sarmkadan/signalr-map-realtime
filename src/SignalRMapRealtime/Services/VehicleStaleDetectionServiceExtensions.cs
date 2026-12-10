@@ -22,10 +22,8 @@ public static class VehicleStaleDetectionServiceExtensions
     {
         ArgumentNullException.ThrowIfNull(services);
 
-        services.AddHostedService<VehicleStaleDetectionService>();
-        services.AddScoped<VehicleStaleDetectionService>(provider =>
-            provider.GetRequiredService<IHostedService>() as VehicleStaleDetectionService ??
-            throw new InvalidOperationException("VehicleStaleDetectionService not found"));
+        services.AddSingleton<VehicleStaleDetectionService>();
+        services.AddHostedService(provider => provider.GetRequiredService<VehicleStaleDetectionService>());
 
         return services;
     }

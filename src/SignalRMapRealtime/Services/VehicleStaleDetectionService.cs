@@ -6,6 +6,7 @@
 
 namespace SignalRMapRealtime.Services;
 
+using System.Collections.Concurrent;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -23,7 +24,7 @@ public class VehicleStaleDetectionService : BackgroundService
 {
     /// <summary>
     /// Number of location update intervals that may elapse before a vehicle is considered stale.
-    /// The stale window is derived as <c>LocationUpdateIntervalSeconds / 60 * StaleWindowIntervalMultiplier</c> minutes.
+    /// The stale window is derived as <c>LocationUpdateIntervalSeconds * StaleWindowIntervalMultiplier</c> seconds.
     /// </summary>
     private const int StaleWindowIntervalMultiplier = 2;
 
@@ -35,8 +36,8 @@ public class VehicleStaleDetectionService : BackgroundService
     private readonly ILogger<VehicleStaleDetectionService> _logger;
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly SignalrMapRealtimeOptions _options;
-    private readonly Dictionary<int, DateTime> _lastActiveTimes = new();
-    private readonly HashSet<int> _currentlyStaleVehicles = new();
+    private readonly ConcurrentDictionary<int, DateTime> _lastActiveTimes = new();
+    private readonly ConcurrentDictionary<int, byte> _currentlyStaleVehicles = new();
 
     /// <summary>
     /// Initializes a new instance of the VehicleStaleDetectionService.
@@ -60,9 +61,9 @@ public class VehicleStaleDetectionService : BackgroundService
     }
 
     /// <summary>
-    /// Gets the stale detection window in minutes from configuration.
+    /// Gets the stale detection window from configuration. Computed in seconds so sub-minute update intervals are not truncated to zero.
     /// </summary>
-    private int StaleWindowMinutes => _options.AppInfo.LocationUpdateIntervalSeconds / 60 * StaleWindowIntervalMultiplier;
+    private TimeSpan StaleWindow => TimeSpan.FromSeconds(_options.AppInfo.LocationUpdateIntervalSeconds * StaleWindowIntervalMultiplier);
 
     /// <summary>
     /// Background service execution that periodically checks for stale vehicles.
@@ -93,7 +94,15 @@ public class VehicleStaleDetectionService : BackgroundService
             {
                 _logger.LogError(ex, "Error in vehicle stale detection service");
                 // Continue on error to prevent worker from stopping
-                await Task.Delay(TimeSpan.FromSeconds(10), stoppingToken).ConfigureAwait(false);
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(10), stoppingToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    _logger.LogInformation("Vehicle stale detection service is stopping");
+                    break;
+                }
             }
         }
 
@@ -111,7 +120,7 @@ public class VehicleStaleDetectionService : BackgroundService
         try
         {
             var now = DateTime.UtcNow;
-            var staleWindow = TimeSpan.FromMinutes(StaleWindowMinutes);
+            var staleWindow = StaleWindow;
             var cutoffTime = now - staleWindow;
 
             _logger.LogDebug("Checking for stale vehicles (cutoff: {CutoffTime})", cutoffTime);
@@ -132,7 +141,7 @@ public class VehicleStaleDetectionService : BackgroundService
                 var timeSinceLastUpdate = now - lastUpdateTime;
 
                 // Check if vehicle is already tracked as stale
-                if (_currentlyStaleVehicles.Contains(vehicleId))
+                if (_currentlyStaleVehicles.ContainsKey(vehicleId))
                 {
                     continue;
                 }
@@ -148,7 +157,7 @@ public class VehicleStaleDetectionService : BackgroundService
                         staleWindow.TotalMinutes);
 
                     // Mark as stale
-                    _currentlyStaleVehicles.Add(vehicleId);
+                    _currentlyStaleVehicles.TryAdd(vehicleId, 0);
                     _lastActiveTimes[vehicleId] = lastUpdateTime;
 
                     // Publish VehicleStaleEvent
@@ -159,7 +168,7 @@ public class VehicleStaleDetectionService : BackgroundService
                         VehicleName = vehicle.Name ?? vehicle.RegistrationNumber,
                         LastUpdateTime = lastUpdateTime,
                         StaleSince = now,
-                        StaleWindowMinutes = StaleWindowMinutes,
+                        StaleWindowMinutes = StaleWindow.TotalMinutes,
                         TimeSinceLastUpdateMinutes = timeSinceLastUpdate.TotalMinutes,
                         IsRecovery = false,
                         WasPreviouslyStale = false
@@ -193,7 +202,7 @@ public class VehicleStaleDetectionService : BackgroundService
             _logger.LogDebug("Checking for recovered vehicles (currently tracking {StaleCount} stale vehicles)", _currentlyStaleVehicles.Count);
 
             // Check each vehicle that was previously marked as stale
-            foreach (var vehicleId in _currentlyStaleVehicles.ToList())
+            foreach (var vehicleId in _currentlyStaleVehicles.Keys.ToList())
             {
                 try
                 {
@@ -203,7 +212,13 @@ public class VehicleStaleDetectionService : BackgroundService
                     if (latestLocation != null)
                     {
                         var lastUpdateTime = latestLocation.RecordedAt;
-                        var timeInStaleState = now - _lastActiveTimes[vehicleId];
+                        // Reset may have cleared the entry concurrently; skip the vehicle in that case.
+                        if (!_lastActiveTimes.TryGetValue(vehicleId, out var staleSince))
+                        {
+                            continue;
+                        }
+
+                        var timeInStaleState = now - staleSince;
 
                         // Check if vehicle has sent a new location update (recovered)
                         if (now - lastUpdateTime < TimeSpan.FromMinutes(RecoveryWindowMinutes)) // Recent update means recovered
@@ -218,8 +233,8 @@ public class VehicleStaleDetectionService : BackgroundService
                                     timeInStaleState.TotalMinutes);
 
                                 // Remove from stale tracking
-                                _currentlyStaleVehicles.Remove(vehicleId);
-                                _lastActiveTimes.Remove(vehicleId);
+                                _currentlyStaleVehicles.TryRemove(vehicleId, out _);
+                                _lastActiveTimes.TryRemove(vehicleId, out _);
 
                                 // Publish VehicleActiveEvent
                                 var activeEvent = new VehicleActiveEvent
@@ -228,7 +243,7 @@ public class VehicleStaleDetectionService : BackgroundService
                                     VehicleRegistration = vehicle.RegistrationNumber,
                                     VehicleName = vehicle.Name ?? vehicle.RegistrationNumber,
                                     RecoveryTime = now,
-                                    StaleWindowMinutes = StaleWindowMinutes,
+                                    StaleWindowMinutes = StaleWindow.TotalMinutes,
                                     TimeInStaleStateMinutes = timeInStaleState.TotalMinutes
                                 };
 
@@ -242,8 +257,8 @@ public class VehicleStaleDetectionService : BackgroundService
                 {
                     _logger.LogError(ex, "Error checking recovery status for vehicle {VehicleId}", vehicleId);
                     // Remove from tracking to prevent repeated errors
-                    _currentlyStaleVehicles.Remove(vehicleId);
-                    _lastActiveTimes.Remove(vehicleId);
+                    _currentlyStaleVehicles.TryRemove(vehicleId, out _);
+                    _lastActiveTimes.TryRemove(vehicleId, out _);
                 }
             }
         }
@@ -260,9 +275,9 @@ public class VehicleStaleDetectionService : BackgroundService
     /// <param name="vehicleId">The vehicle ID to reset.</param>
     public void ResetVehicleStaleTracking(int vehicleId)
     {
-        if (_currentlyStaleVehicles.Remove(vehicleId))
+        if (_currentlyStaleVehicles.TryRemove(vehicleId, out _))
         {
-            _lastActiveTimes.Remove(vehicleId);
+            _lastActiveTimes.TryRemove(vehicleId, out _);
             _logger.LogDebug("Reset stale tracking for vehicle {VehicleId}", vehicleId);
         }
     }

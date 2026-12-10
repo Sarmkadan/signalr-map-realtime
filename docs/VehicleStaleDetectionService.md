@@ -16,7 +16,7 @@ public class VehicleStaleDetectionService : BackgroundService
 | `ExecuteAsync(CancellationToken)` (protected override) | The detection loop. See [Execution loop](#execution-loop). |
 | `ResetVehicleStaleTracking(int vehicleId)` | Forgets a vehicle's stale state. Does not publish any event. See [Manual reset](#manual-reset). |
 
-The class is not sealed. The file does not show how the service is registered in DI. The constructor's doc comment says it takes `IServiceScopeFactory` so that scoped services (repositories, the domain event dispatcher) are resolved from a valid lifetime. A `BackgroundService` is a singleton, so it cannot inject scoped services directly.
+The class is not sealed. `AddVehicleStaleDetectionService()` registers it as a singleton and adds it as the hosted service via `AddHostedService(p => p.GetRequiredService<VehicleStaleDetectionService>())`, so `ResetVehicleStaleTracking` called through the singleton affects the instance that runs the loop. The constructor takes `IServiceScopeFactory` so that scoped services (repositories, the domain event dispatcher) are resolved from a valid lifetime.
 
 ## Constants
 
@@ -32,13 +32,14 @@ The loop delay is a literal `30` seconds in `ExecuteAsync`. The error back-off i
 The stale window is a computed property:
 
 ```csharp
-StaleWindowMinutes = _options.AppInfo.LocationUpdateIntervalSeconds / 60 * StaleWindowIntervalMultiplier;
+StaleWindow => TimeSpan.FromSeconds(_options.AppInfo.LocationUpdateIntervalSeconds * StaleWindowIntervalMultiplier);
 ```
 
 Read it with these rules in mind:
 
-- The division is integer division. `LocationUpdateIntervalSeconds` is truncated to whole minutes before the multiplier is applied. With an interval of 90 seconds, the window is `1 * 2 = 2` minutes. With an interval under 60 seconds, the window is `0` minutes.
-- A zero-minute window makes every vehicle with a located position look stale on the first check. Any positive age is greater than zero. The file does not validate the setting.
+- The window is computed in seconds, so no truncation happens. With an interval of 30 seconds, the window is `60` seconds (1 minute). With an interval of 90 seconds, it is `180` seconds (3 minutes).
+- Event payloads (`StaleWindowMinutes` on `VehicleStaleEvent` and `VehicleActiveEvent`) carry `StaleWindow.TotalMinutes` as a `double`.
+- The file does not validate the setting. `AppInfo` validation limits `LocationUpdateIntervalSeconds` to 1–600.
 - The stale window is recomputed on every access. It is not cached.
 
 The recovery window is fixed at 5 minutes and does not depend on the configuration.
@@ -123,7 +124,7 @@ Errors are handled per vehicle. A failure for one vehicle is logged as an Error,
 
 ## Thread safety and state
 
-State lives in two non-thread-safe collections: `Dictionary<int, DateTime> _lastActiveTimes` and `HashSet<int> _currentlyStaleVehicles`. The loop is the only code path that writes them during normal operation, and the loop runs on one thread. `ResetVehicleStaleTracking` is public and can be called from other threads, but it does not lock. A reset that overlaps with a detection cycle is a data race. The file does not guard against it.
+State lives in two `ConcurrentDictionary` instances: `_lastActiveTimes` (`int` → `DateTime`) and `_currentlyStaleVehicles` (`int` → unused `byte`, used as a set). `ResetVehicleStaleTracking` can be called from other threads. Each operation on the collections is atomic. A reset that overlaps with a detection cycle can still interleave between the two collections. The recovery pass skips a vehicle whose `_lastActiveTimes` entry was removed mid-cycle.
 
 ## Cancellation
 
