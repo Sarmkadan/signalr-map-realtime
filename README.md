@@ -2861,3 +2861,30 @@ class Program
     }
 }
 ```
+
+## Rate Limiting
+
+`RateLimitingMiddleware` (registered by `UseRateLimiting()` in `Program.cs`) counts requests per client within a sliding window and returns `TooManyRequestsStatusCode` (429 by default) once the limit for the endpoint is reached. Limits are configured under the `RateLimiting` section.
+
+The client is identified by the authenticated user ID when available, and otherwise by the IP address of the TCP connection (`HttpContext.Connection.RemoteIpAddress`). The middleware never reads `X-Forwarded-For`: that header is set by the client, so trusting it would let any caller pick a new bucket per request, or spoof an address listed in `WhitelistedIps`.
+
+### Deployments behind a reverse proxy
+
+Behind a reverse proxy or load balancer, the connection's `RemoteIpAddress` is the proxy's address, so every client would share one bucket. Configure ASP.NET Core's forwarded headers handling so the middleware sees the real client address, and only trust the proxies you control:
+
+```csharp
+builder.Services.Configure<ForwardedHeadersOptions>(options =>
+{
+    options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    options.KnownProxies.Add(IPAddress.Parse("10.0.0.5"));          // your proxy's address
+    // or trust a whole range:
+    // options.KnownNetworks.Add(new IPNetwork(IPAddress.Parse("10.0.0.0"), 24));
+});
+
+// ...
+
+app.UseForwardedHeaders();   // must run before UseRateLimiting()
+app.UseRateLimiting();
+```
+
+`UseForwardedHeaders` rewrites `RemoteIpAddress` from `X-Forwarded-For` only when the request comes from a known proxy or network, and it walks the header from the right so a client cannot prepend its own entries. Without `KnownProxies`/`KnownNetworks`, the middleware ignores forwarded headers from every address except loopback. Do not clear `KnownProxies` and `KnownNetworks` to accept forwarded headers from any address: that brings back the spoofing described above.

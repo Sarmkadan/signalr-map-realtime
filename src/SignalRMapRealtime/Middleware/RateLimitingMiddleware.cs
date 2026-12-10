@@ -28,7 +28,7 @@ public class RateLimitingMiddleware
     private const int PruneEveryNRequests = 1000;
     private const int PruneWhenSizeExceeds = 10000;
     private const int MaxTimestampsPerClient = 1000;
-    private static int _windowSizeSeconds;
+    private readonly int _windowSizeSeconds;
 
     /// <summary>
     /// Initializes the rate limiting middleware.
@@ -75,8 +75,8 @@ public class RateLimitingMiddleware
         // Get the rate limit for this endpoint
         var requestsPerMinute = GetRateLimitForEndpoint(request.Path);
 
-        // Check if client has exceeded the rate limit
-        if (HasExceededRateLimit(clientId, requestsPerMinute))
+        // Check and record the request atomically so concurrent requests cannot all pass the check
+        if (!TryAcquire(clientId, requestsPerMinute, out var remaining))
         {
             _logger.LogWarning("Rate limit exceeded for client {ClientId}. Path: {Path}", clientId, request.Path);
 
@@ -100,13 +100,9 @@ public class RateLimitingMiddleware
             return;
         }
 
-        // Record this request
-        RecordRequest(clientId);
-
         // Add rate limit headers to response if enabled
         if (_options.IncludeRateLimitHeaders)
         {
-            var remaining = GetRemainingRequests(clientId, requestsPerMinute);
             context.Response.OnStarting(() =>
             {
                 context.Response.Headers["X-RateLimit-Limit"] = requestsPerMinute.ToString();
@@ -144,18 +140,13 @@ public class RateLimitingMiddleware
     }
 
     /// <summary>
-    /// Extracts the client's IP address from the request.
-    /// Handles X-Forwarded-For header for proxy scenarios.
+    /// Extracts the client's IP address from the connection.
+    /// X-Forwarded-For is deliberately ignored: it is client-controlled and would let callers
+    /// pick their own rate-limit bucket or spoof a whitelisted IP. Behind a reverse proxy,
+    /// configure ForwardedHeadersOptions (KnownProxies/KnownNetworks) so RemoteIpAddress is rewritten.
     /// </summary>
     private string GetClientIpAddress(HttpContext context)
     {
-        // Check for X-Forwarded-For header (proxy scenarios)
-        if (context.Request.Headers.TryGetValue("X-Forwarded-For", out var forwardedFor))
-        {
-            var ips = forwardedFor.ToString().Split(',');
-            return ips[0].Trim();
-        }
-
         return context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
     }
 
@@ -178,26 +169,16 @@ public class RateLimitingMiddleware
     }
 
     /// <summary>
-    /// Checks if a client has exceeded their rate limit.
+    /// Atomically checks the client's limit and, if it is not exceeded, records the request.
+    /// Returns false without recording when the limit is already reached.
     /// </summary>
-    private bool HasExceededRateLimit(string clientId, int requestsPerMinute)
-    {
-        lock (LockObject)
-        {
-            if (!RequestTracker.TryGetValue(clientId, out var timestamps))
-                return false;
-
-            var cutoffTime = DateTime.UtcNow.AddSeconds(-_options.WindowSizeSeconds);
-            var recentRequests = timestamps.Count(t => t > cutoffTime);
-
-            return recentRequests >= requestsPerMinute;
-        }
-    }
-
-    /// <summary>
-    /// Records a request for a client in the tracker.
-    /// </summary>
-    private void RecordRequest(string clientId)
+    /// <param name="clientId">Tracker key such as "ip:10.0.0.1" or "user:42".</param>
+    /// <param name="requestsPerMinute">Maximum requests allowed within the window.</param>
+    /// <param name="remaining">
+    /// Requests still allowed in the current window after this call: the count left after a
+    /// successful record, or 0 when rejected.
+    /// </param>
+    private bool TryAcquire(string clientId, int requestsPerMinute, out int remaining)
     {
         lock (LockObject)
         {
@@ -207,31 +188,44 @@ public class RateLimitingMiddleware
                 RequestTracker[clientId] = timestamps;
             }
 
+            var cutoffTime = DateTime.UtcNow.AddSeconds(-_windowSizeSeconds);
+            var recentRequests = timestamps.Count(t => t > cutoffTime);
+
+            if (recentRequests >= requestsPerMinute)
+            {
+                remaining = 0;
+                return false;
+            }
+
             timestamps.Add(DateTime.UtcNow);
+            remaining = Math.Max(0, requestsPerMinute - recentRequests - 1);
 
             // Increment request counter and possibly prune
             _requestCount++;
             if (_requestCount >= PruneEveryNRequests || RequestTracker.Count > PruneWhenSizeExceeds)
             {
                 _requestCount = 0;
-                PruneOldEntries();
+                PruneOldEntries(_windowSizeSeconds);
             }
 
             // Clean up old requests for this client to prevent memory bloat
             if (timestamps.Count > MaxTimestampsPerClient)
             {
-                var cutoffTime = DateTime.UtcNow.AddSeconds(-_windowSizeSeconds);
                 timestamps.RemoveAll(t => t < cutoffTime);
             }
+
+            return true;
         }
     }
 
     /// <summary>
     /// Sweeps all client entries to remove outdated timestamps and empty entries.
+    /// Must be called while holding <c>LockObject</c>.
     /// </summary>
-    private static void PruneOldEntries()
+    /// <param name="windowSizeSeconds">Window length; timestamps older than this are discarded.</param>
+    private static void PruneOldEntries(int windowSizeSeconds)
     {
-        var cutoffTime = DateTime.UtcNow.AddSeconds(-_windowSizeSeconds);
+        var cutoffTime = DateTime.UtcNow.AddSeconds(-windowSizeSeconds);
         var keysToRemove = new List<string>();
 
         foreach (var kvp in RequestTracker)
@@ -250,23 +244,6 @@ public class RateLimitingMiddleware
         foreach (var key in keysToRemove)
         {
             RequestTracker.Remove(key);
-        }
-    }
-
-    /// <summary>
-    /// Gets the number of remaining requests for a client.
-    /// </summary>
-    private int GetRemainingRequests(string clientId, int requestsPerMinute)
-    {
-        lock (LockObject)
-        {
-            if (!RequestTracker.TryGetValue(clientId, out var timestamps))
-                return requestsPerMinute;
-
-            var cutoffTime = DateTime.UtcNow.AddSeconds(-_options.WindowSizeSeconds);
-            var recentRequests = timestamps.Count(t => t > cutoffTime);
-
-            return Math.Max(0, requestsPerMinute - recentRequests);
         }
     }
 
