@@ -87,20 +87,38 @@ public class LocationUpdateThrottler : IDisposable
         var interval = _options.GetIntervalForAssetType(assetType);
         var now = DateTime.UtcNow;
 
-        if (_lastUpdateTimes.TryGetValue(vehicleId, out var lastUpdate) && now - lastUpdate < interval)
+        // Compare-and-set loop: the read of the last accepted timestamp and the write of the new one
+        // must not be separated by another caller, otherwise two concurrent updates can both be accepted.
+        while (true)
         {
-            _logger.LogDebug(
-                "Location update throttled for vehicle {VehicleId} (asset type: {AssetType}). Last update was {LastUpdateSeconds} seconds ago, minimum interval is {IntervalSeconds} seconds",
-                vehicleId,
-                assetType,
-                (now - lastUpdate).TotalSeconds,
-                interval.TotalSeconds);
-            return true;
-        }
+            if (!_lastUpdateTimes.TryGetValue(vehicleId, out var lastUpdate))
+            {
+                if (_lastUpdateTimes.TryAdd(vehicleId, now))
+                {
+                    _logger.LogDebug("Accepted location update for vehicle {VehicleId} (asset type: {AssetType})", vehicleId, assetType);
+                    return false;
+                }
 
-        _lastUpdateTimes[vehicleId] = now;
-        _logger.LogDebug("Accepted location update for vehicle {VehicleId} (asset type: {AssetType})", vehicleId, assetType);
-        return false;
+                continue;
+            }
+
+            if (now - lastUpdate < interval)
+            {
+                _logger.LogDebug(
+                    "Location update throttled for vehicle {VehicleId} (asset type: {AssetType}). Last update was {LastUpdateSeconds} seconds ago, minimum interval is {IntervalSeconds} seconds",
+                    vehicleId,
+                    assetType,
+                    (now - lastUpdate).TotalSeconds,
+                    interval.TotalSeconds);
+                return true;
+            }
+
+            if (_lastUpdateTimes.TryUpdate(vehicleId, now, lastUpdate))
+            {
+                _logger.LogDebug("Accepted location update for vehicle {VehicleId} (asset type: {AssetType})", vehicleId, assetType);
+                return false;
+            }
+        }
     }
 
     /// <summary>
@@ -114,7 +132,7 @@ public class LocationUpdateThrottler : IDisposable
     /// </summary>
     /// <param name="locationDto">The location update to buffer.</param>
     /// <param name="assetType">The type of asset for throttling configuration.</param>
-    /// <returns><c>true</c> if the update was buffered; <c>false</c> if throttled or rejected.</returns>
+    /// <returns><c>true</c> if the update was buffered or, when throttling is disabled, broadcast directly; <c>false</c> if throttled or rejected.</returns>
     /// <exception cref="ArgumentNullException">Thrown when locationDto is null.</exception>
     public bool AddToBuffer(LocationDto locationDto, AssetType assetType)
     {
@@ -122,7 +140,9 @@ public class LocationUpdateThrottler : IDisposable
 
         if (!_options.Enabled)
         {
-            return false;
+            // Throttling is off: every update is broadcast as-is, without coalescing.
+            _ = BroadcastDirectlyAsync(locationDto);
+            return true;
         }
 
         // Check if this update should be throttled based on minimum interval
@@ -282,6 +302,27 @@ public class LocationUpdateThrottler : IDisposable
         }
 
         return count;
+    }
+
+    /// <summary>
+    /// Sends a single location update to the vehicle group without buffering or coalescing.
+    /// Used when throttling is disabled. Both sends are started before awaiting, so consecutive
+    /// updates for the same vehicle keep their order on the wire. Failures are logged, not rethrown,
+    /// because the caller does not await this task.
+    /// </summary>
+    private async Task BroadcastDirectlyAsync(LocationDto locationDto)
+    {
+        try
+        {
+            var group = _hubContext.Clients.Group($"vehicle-{locationDto.VehicleId}");
+            var locationUpdated = group.SendAsync("LocationUpdated", locationDto);
+            var vehicleLocationUpdated = group.SendAsync("VehicleLocationUpdated", locationDto);
+            await Task.WhenAll(locationUpdated, vehicleLocationUpdated).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error broadcasting unthrottled location update for vehicle {VehicleId}", locationDto.VehicleId);
+        }
     }
 
     /// <summary>

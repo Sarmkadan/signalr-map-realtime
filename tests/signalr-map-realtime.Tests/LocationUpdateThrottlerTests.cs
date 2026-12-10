@@ -181,6 +181,35 @@ public class LocationUpdateThrottlerTests
     }
 
     [Fact]
+    public async Task ShouldThrottle_ConcurrentCallsForSameVehicleWithinInterval_AcceptsExactlyOne()
+    {
+        // Each round uses a fresh vehicle so the previous round's state cannot influence the result.
+        // FixedAsset has a 60 second window, so nothing expires during the test.
+        const int rounds = 200;
+
+        for (var round = 0; round < rounds; round++)
+        {
+            var vehicleId = 10_000 + round;
+            using var gate = new Barrier(2);
+
+            var results = await Task.WhenAll(
+                Task.Run(() =>
+                {
+                    gate.SignalAndWait();
+                    return _throttler.ShouldThrottle(vehicleId, AssetType.FixedAsset);
+                }),
+                Task.Run(() =>
+                {
+                    gate.SignalAndWait();
+                    return _throttler.ShouldThrottle(vehicleId, AssetType.FixedAsset);
+                }));
+
+            results.Count(throttled => !throttled).Should().Be(1,
+                $"exactly one of two concurrent updates for vehicle {vehicleId} must be accepted");
+        }
+    }
+
+    [Fact]
     public void Remove_RemovesVehicleFromThrottleDictionary()
     {
         // Arrange - add vehicle to throttle dictionary

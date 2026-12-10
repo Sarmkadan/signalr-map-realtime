@@ -67,6 +67,43 @@ public class LocationUpdateThrottlerFlushTests
         await WaitForBroadcastAsync(sent, "VehicleLocationUpdated", third);
     }
 
+    [Fact]
+    public void AddToBuffer_WhenDisabled_BroadcastsEveryUpdateWithoutCoalescing()
+    {
+        // Arrange - throttling disabled: no buffering, every update must reach the vehicle group
+        var sent = new ConcurrentQueue<(string Method, object? Payload)>();
+        var clientProxy = Substitute.For<IClientProxy>();
+        clientProxy
+            .SendCoreAsync(Arg.Any<string>(), Arg.Any<object?[]>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                sent.Enqueue((call.ArgAt<string>(0), call.ArgAt<object?[]>(1)[0]));
+                return Task.CompletedTask;
+            });
+
+        var hubContext = Substitute.For<IHubContext<LocationHub>>();
+        hubContext.Clients.Group($"vehicle-{VehicleId}").Returns(clientProxy);
+
+        using var throttler = new LocationUpdateThrottler(
+            Options.Create(new ThrottleOptions { Enabled = false }),
+            Substitute.For<ILogger<LocationUpdateThrottler>>(),
+            hubContext);
+
+        var first = CreateLocation(latitude: 1.0);
+        var second = CreateLocation(latitude: 2.0);
+
+        // Act - two updates in a row, both inside what would be a throttle window
+        throttler.AddToBuffer(first, AssetType.FixedAsset).Should().BeTrue();
+        throttler.AddToBuffer(second, AssetType.FixedAsset).Should().BeTrue();
+
+        // Assert - each update is sent on both events, in arrival order, with nothing dropped
+        sent.ToArray().Should().Equal(
+            ("LocationUpdated", (object?)first),
+            ("VehicleLocationUpdated", first),
+            ("LocationUpdated", second),
+            ("VehicleLocationUpdated", second));
+    }
+
     private static LocationDto CreateLocation(double latitude) => new()
     {
         VehicleId = VehicleId,
