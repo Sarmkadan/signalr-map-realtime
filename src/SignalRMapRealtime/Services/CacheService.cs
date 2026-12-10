@@ -6,6 +6,7 @@
 
 namespace SignalRMapRealtime.Services;
 
+using System.Collections.Concurrent;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Options;
 using SignalRMapRealtime.Configuration;
@@ -62,6 +63,9 @@ public class MemoryCacheService : ICacheService
     private readonly IMemoryCache _memoryCache;
     private readonly ILogger<MemoryCacheService> _logger;
     private readonly CachingOptions _options;
+    private readonly ConcurrentDictionary<string, byte> _trackedKeys = new();
+    // Guards _trackedKeys together with the matching cache entries so the two never disagree.
+    private readonly object _trackingLock = new();
 
     public MemoryCacheService(
         IMemoryCache memoryCache,
@@ -90,13 +94,7 @@ public class MemoryCacheService : ICacheService
         _logger.LogDebug("Cache miss for key: {Key}. Creating value...", key);
 
         var value = await factory().ConfigureAwait(false);
-        var cacheOptions = new MemoryCacheEntryOptions
-        {
-            AbsoluteExpirationRelativeToNow = expiration ?? TimeSpan.FromSeconds(_options.DefaultDurationSeconds),
-            SlidingExpiration = TimeSpan.FromSeconds(_options.DefaultDurationSeconds / 2)
-        };
-
-        _memoryCache.Set(key, value, cacheOptions);
+        SetEntry(key, value, expiration);
         return value;
     }
 
@@ -125,16 +123,39 @@ public class MemoryCacheService : ICacheService
         if (!_options.Enabled)
             return Task.CompletedTask;
 
+        SetEntry(key, value, expiration);
+        _logger.LogDebug("Cached value for key: {Key} with expiration: {Expiration}", key, expiration);
+
+        return Task.CompletedTask;
+    }
+
+    private void SetEntry<T>(string key, T value, TimeSpan? expiration)
+    {
         var cacheOptions = new MemoryCacheEntryOptions
         {
             AbsoluteExpirationRelativeToNow = expiration ?? TimeSpan.FromSeconds(_options.DefaultDurationSeconds),
             SlidingExpiration = TimeSpan.FromSeconds(_options.DefaultDurationSeconds / 2)
         };
+        cacheOptions.RegisterPostEvictionCallback(OnEntryEvicted);
 
-        _memoryCache.Set(key, value, cacheOptions);
-        _logger.LogDebug("Cached value for key: {Key} with expiration: {Expiration}", key, expiration);
+        lock (_trackingLock)
+        {
+            _trackedKeys[key] = 0;
+            _memoryCache.Set(key, value, cacheOptions);
+        }
+    }
 
-        return Task.CompletedTask;
+    // Callbacks run asynchronously, so by the time this runs the key may already hold a newer entry.
+    private void OnEntryEvicted(object key, object? value, EvictionReason reason, object? state)
+    {
+        if (key is not string cacheKey)
+            return;
+
+        lock (_trackingLock)
+        {
+            if (!_memoryCache.TryGetValue(cacheKey, out _))
+                _trackedKeys.TryRemove(cacheKey, out _);
+        }
     }
 
     /// <summary>
@@ -148,25 +169,86 @@ public class MemoryCacheService : ICacheService
     }
 
     /// <summary>
-    /// Removes cached values matching a pattern (e.g., "location:*").
-    /// Note: In-memory cache doesn't support pattern matching natively,
-    /// so this is a no-op for memory cache. Use distributed cache for pattern support.
+    /// Removes cached values whose keys match a glob pattern (e.g., "locations:*"). '*' matches any run of
+    /// characters, including none; all other characters match literally, case-sensitively.
+    /// Only entries written through this service are considered.
     /// </summary>
     public Task RemoveByPatternAsync(string pattern)
     {
-        _logger.LogWarning("Pattern-based cache removal not supported in memory cache. Pattern: {Pattern}", pattern);
+        int removed;
+        lock (_trackingLock)
+        {
+            removed = RemoveTrackedKeys(key => MatchesPattern(pattern, key));
+        }
+
+        _logger.LogDebug("Removed {Count} cache entries for pattern: {Pattern}", removed, pattern);
         return Task.CompletedTask;
     }
 
     /// <summary>
-    /// Clears all cached values. Only practical for testing.
+    /// Clears all cached values written through this service. Entries set directly on the underlying
+    /// IMemoryCache are not affected.
     /// </summary>
     public Task ClearAsync()
     {
         _logger.LogWarning("Clearing all cache entries");
-        // There's no built-in way to clear all items in IMemoryCache
-        // This would require maintaining our own dictionary of keys
+        lock (_trackingLock)
+        {
+            RemoveTrackedKeys(_ => true);
+        }
+
         return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Snapshot of the keys currently tracked for invalidation. Used by unit tests.
+    /// </summary>
+    internal IReadOnlyCollection<string> TrackedKeys => _trackedKeys.Keys.ToArray();
+
+    // Caller must hold _trackingLock.
+    private int RemoveTrackedKeys(Func<string, bool> predicate)
+    {
+        var matched = _trackedKeys.Keys.Where(predicate).ToList();
+        foreach (var key in matched)
+        {
+            _memoryCache.Remove(key);
+            _trackedKeys.TryRemove(key, out _);
+        }
+
+        return matched.Count;
+    }
+
+    // Iterative wildcard match with '*' as the only metacharacter. Avoids regex, so no backtracking blow-up.
+    internal static bool MatchesPattern(string pattern, string key)
+    {
+        int p = 0, k = 0, starPattern = -1, starKey = 0;
+        while (k < key.Length)
+        {
+            if (p < pattern.Length && pattern[p] == '*')
+            {
+                starPattern = p++;
+                starKey = k;
+            }
+            else if (p < pattern.Length && pattern[p] == key[k])
+            {
+                p++;
+                k++;
+            }
+            else if (starPattern >= 0)
+            {
+                p = starPattern + 1;
+                k = ++starKey;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        while (p < pattern.Length && pattern[p] == '*')
+            p++;
+
+        return p == pattern.Length;
     }
 
     /// <summary>
