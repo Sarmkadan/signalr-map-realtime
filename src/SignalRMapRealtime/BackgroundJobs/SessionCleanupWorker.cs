@@ -34,16 +34,31 @@ public class SessionCleanupWorker : BackgroundService
 
     private readonly ILogger<SessionCleanupWorker> _logger;
     private readonly IServiceProvider _serviceProvider;
+    private readonly int _archiveBatchSize;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="SessionCleanupWorker"/> class.
     /// </summary>
     public SessionCleanupWorker(ILogger<SessionCleanupWorker> logger, IServiceProvider serviceProvider)
+        : this(logger, serviceProvider, ArchiveBatchSize)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance with a custom archive batch size. Used by tests to exercise multi-batch deletes.
+    /// </summary>
+    /// <param name="logger">Receives cleanup progress and failure messages.</param>
+    /// <param name="serviceProvider">Creates a scope per cleanup pass to resolve <see cref="ApplicationDbContext"/>.</param>
+    /// <param name="archiveBatchSize">Maximum number of location rows deleted per statement; must be greater than zero.</param>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="archiveBatchSize"/> is zero or negative.</exception>
+    internal SessionCleanupWorker(ILogger<SessionCleanupWorker> logger, IServiceProvider serviceProvider, int archiveBatchSize)
     {
         ArgumentNullException.ThrowIfNull(logger);
         ArgumentNullException.ThrowIfNull(serviceProvider);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(archiveBatchSize);
         _logger = logger;
         _serviceProvider = serviceProvider;
+        _archiveBatchSize = archiveBatchSize;
     }
 
     /// <summary>
@@ -100,7 +115,7 @@ public class SessionCleanupWorker : BackgroundService
     /// Marks inactive tracking sessions as completed.
     /// A session is considered inactive if no location updates in the last 24 hours.
     /// </summary>
-    private async Task CleanupInactiveSessionsAsync(
+    internal async Task CleanupInactiveSessionsAsync(
         ApplicationDbContext dbContext,
         CancellationToken cancellationToken)
     {
@@ -129,7 +144,7 @@ public class SessionCleanupWorker : BackgroundService
     /// Archives (deletes) old location records to maintain database performance.
     /// Keeps only the last 30 days of location data.
     /// </summary>
-    private async Task ArchiveOldLocationsAsync(
+    internal async Task ArchiveOldLocationsAsync(
         ApplicationDbContext dbContext,
         CancellationToken cancellationToken)
     {
@@ -145,12 +160,12 @@ public class SessionCleanupWorker : BackgroundService
             deleted = await dbContext.Locations
                 .Where(l => l.CreatedAt < cutoffTime)
                 .OrderBy(l => l.Id)
-                .Take(ArchiveBatchSize)
+                .Take(_archiveBatchSize)
                 .ExecuteDeleteAsync(cancellationToken)
                 .ConfigureAwait(false);
             totalDeleted += deleted;
         }
-        while (deleted == ArchiveBatchSize && !cancellationToken.IsCancellationRequested);
+        while (deleted == _archiveBatchSize && !cancellationToken.IsCancellationRequested);
 
         if (totalDeleted == 0)
         {

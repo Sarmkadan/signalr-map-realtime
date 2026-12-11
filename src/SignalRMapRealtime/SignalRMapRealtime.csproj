@@ -33,6 +33,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="signalr-map-realtime.Tests" />
+    <InternalsVisibleTo Include="signalr-map-realtime.SrcTests" />
   </ItemGroup>
 
   <ItemGroup>
